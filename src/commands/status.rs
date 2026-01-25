@@ -1,0 +1,83 @@
+use anyhow::Result;
+use std::path::Path;
+
+use crate::registry::ProjectRegistry;
+use crate::Config;
+
+pub async fn run(path: &Path, config: &Config) -> Result<()> {
+    // Show all registered projects
+    print_registered_projects()?;
+    println!();
+    
+    // Show local index status for the given path
+    print_local_index_status(path, config)?;
+    
+    Ok(())
+}
+
+fn print_registered_projects() -> Result<()> {
+    let registry = ProjectRegistry::load()?;
+    
+    println!("Registered Projects ({})", registry.projects.len());
+    println!("────────────────────");
+    
+    if registry.projects.is_empty() {
+        println!("  No projects registered.");
+        println!("  Use 'zift add <path>' to add a project.");
+        return Ok(());
+    }
+    
+    for project_path in &registry.projects {
+        let path_display = if project_path.to_string_lossy().len() > 50 {
+            format!("...{}", &project_path.to_string_lossy()[project_path.to_string_lossy().len()-47..])
+        } else {
+            project_path.display().to_string()
+        };
+        
+        println!("  {}", path_display);
+    }
+    
+    Ok(())
+}
+
+fn print_local_index_status(path: &Path, config: &Config) -> Result<()> {
+    let path = match path.canonicalize() {
+        Ok(p) => p,
+        Err(_) => {
+            println!("Local Index: path not found");
+            return Ok(());
+        }
+    };
+    
+    println!("Local Index ({})", path.display());
+    println!("───────────");
+    
+    let store = match crate::store::VectorStore::open(&path) {
+        Ok(s) => s,
+        Err(_) => {
+            println!("  No index found.");
+            return Ok(());
+        }
+    };
+
+    if !store.has_index()? {
+        println!("  No index found.");
+        return Ok(());
+    }
+
+    let stats = store.stats()?;
+    
+    println!("  Files indexed: {}", stats.total_files);
+    println!("  Total chunks:  {}", stats.total_chunks);
+    println!("  Model:         {}", config.model);
+    println!("  Last updated:  {}", stats.last_updated);
+
+    // Check for stale files
+    let stale_files = store.get_stale_files(&path)?;
+    if !stale_files.is_empty() {
+        println!();
+        println!("  ⚠️  {} files are stale. They will be re-indexed on next query.", stale_files.len());
+    }
+
+    Ok(())
+}

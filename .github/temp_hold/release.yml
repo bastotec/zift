@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            use-cross: true
+            features: ""
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            use-cross: true
+            features: ""
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            use-cross: false
+            features: ""
+          - target: aarch64-apple-darwin
+            os: macos-14
+            use-cross: false
+            features: "metal"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Cross
+        if: matrix.use-cross
+        run: cargo install cross --git https://github.com/cross-rs/cross.git
+
+      - name: Build Binary
+        run: |
+          FEATURES_ARG=""
+          if [ -n "${{ matrix.features }}" ]; then
+            FEATURES_ARG="--features ${{ matrix.features }}"
+          fi
+          
+          if [ "${{ matrix.use-cross }}" = "true" ]; then
+            cross build --release --target ${{ matrix.target }} $FEATURES_ARG
+          else
+            cargo build --release --target ${{ matrix.target }} $FEATURES_ARG
+          fi
+
+      - name: Package Artifact
+        run: |
+          BIN_NAME="zift"
+          PROJECT_NAME="zift"
+          DIR="target/${{ matrix.target }}/release"
+          
+          # Strip binary for smaller size (Linux/Mac)
+          if [[ "${{ matrix.target }}" == *"linux"* ]]; then
+            strip "$DIR/$BIN_NAME"
+          fi
+
+          # Add -metal suffix for Apple Silicon
+          ARTIFACT_NAME="$PROJECT_NAME-${{ matrix.target }}"
+          if [[ "${{ matrix.features }}" == *"metal"* ]]; then
+            ARTIFACT_NAME="$ARTIFACT_NAME-metal"
+          fi
+
+          tar -czf "$ARTIFACT_NAME.tar.gz" -C "$DIR" "$BIN_NAME"
+
+      - name: Upload to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: "*.tar.gz"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
