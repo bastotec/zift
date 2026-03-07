@@ -21,7 +21,8 @@ fn print_registered_projects() -> Result<()> {
 
     if registry.projects.is_empty() {
         println!("  No projects registered.");
-        println!("  Use 'zift add <path>' to add a project.");
+        println!("  Projects register automatically on first query.");
+        println!("  Use 'zift add <path> --sync' to pre-index explicitly.");
         return Ok(());
     }
 
@@ -42,7 +43,7 @@ fn print_registered_projects() -> Result<()> {
 }
 
 fn print_local_index_status(path: &Path) -> Result<()> {
-    let path = match path.canonicalize() {
+    let path = match crate::registry::resolve_project_path(path) {
         Ok(p) => p,
         Err(_) => {
             println!("Local Index: path not found");
@@ -57,12 +58,14 @@ fn print_local_index_status(path: &Path) -> Result<()> {
         Ok(s) => s,
         Err(_) => {
             println!("  No index found.");
+            println!("  Run a query here to build one automatically.");
             return Ok(());
         }
     };
 
     if !store.has_index()? {
         println!("  No index found.");
+        println!("  Run a query here to build one automatically.");
         return Ok(());
     }
 

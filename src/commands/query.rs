@@ -17,9 +17,17 @@ pub async fn run(
     config: &Config,
 ) -> Result<()> {
     let total_start = Instant::now();
-    let path = path.canonicalize()?;
+    let path = crate::registry::resolve_project_path(path)?;
     let cwd = std::env::current_dir()?.canonicalize()?;
     tracing::debug!("Searching for '{}' in {}", query, path.display());
+
+    let mut registry = crate::ProjectRegistry::load()?;
+    let was_registered = registry.add(&path)?;
+    if was_registered {
+        eprintln!("Registered {}.", path.display());
+    }
+
+    ensure_index_ready(&path, config).await?;
 
     // Before searching, refresh stale files
     let index_start = Instant::now();
@@ -28,25 +36,6 @@ pub async fn run(
 
     // Get the store
     let store = crate::store::VectorStore::open(&path)?;
-
-    // Check if index exists
-    if !store.has_index()? {
-        eprintln!(
-            "No index found for {}. Run 'zift add --sync' first.",
-            path.display()
-        );
-        return Ok(());
-    }
-
-    let stats = store.stats()?;
-    if stats.model_name != config.model {
-        anyhow::bail!(
-            "Index model '{}' does not match configured model '{}'. Rebuild with 'zift add --sync --force {}'.",
-            stats.model_name,
-            config.model,
-            path.display()
-        );
-    }
 
     // Search
     let search_limit = if local { limit * 10 } else { limit };
@@ -129,6 +118,27 @@ pub async fn run(
         index_time,
         indexed_count,
     );
+
+    Ok(())
+}
+
+async fn ensure_index_ready(path: &Path, config: &Config) -> Result<()> {
+    let store = crate::store::VectorStore::open(path)?;
+
+    if !store.has_index()? {
+        eprintln!("No index found for {}. Building one now...", path.display());
+        crate::commands::index::run(path, false, true, config).await?;
+        return Ok(());
+    }
+
+    let stats = store.stats()?;
+    if stats.model_name != config.model {
+        eprintln!(
+            "Index model '{}' does not match configured model '{}'. Rebuilding...",
+            stats.model_name, config.model
+        );
+        crate::commands::index::run(path, true, true, config).await?;
+    }
 
     Ok(())
 }

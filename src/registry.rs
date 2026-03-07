@@ -34,7 +34,7 @@ impl ProjectRegistry {
     }
 
     pub fn add(&mut self, path: &Path) -> Result<bool> {
-        let path = path.canonicalize()?;
+        let path = resolve_project_path(path)?;
         if self.projects.contains(&path) {
             return Ok(false);
         }
@@ -44,7 +44,7 @@ impl ProjectRegistry {
     }
 
     pub fn remove(&mut self, path: &Path) -> Result<bool> {
-        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let path = resolve_project_path(path).unwrap_or_else(|_| path.to_path_buf());
         let len_before = self.projects.len();
         self.projects.retain(|p| p != &path);
         if self.projects.len() != len_before {
@@ -53,5 +53,47 @@ impl ProjectRegistry {
         } else {
             Ok(false)
         }
+    }
+}
+
+pub fn resolve_project_path(path: &Path) -> Result<PathBuf> {
+    let canonical = path.canonicalize()?;
+    let start = if canonical.is_file() {
+        canonical.parent().unwrap_or(&canonical)
+    } else {
+        &canonical
+    };
+
+    Ok(find_git_root(start).unwrap_or_else(|| start.to_path_buf()))
+}
+
+fn find_git_root(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_git_root_from_nested_directory() {
+        let base = std::env::temp_dir().join(format!(
+            "zift-registry-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let nested = base.join("repo/src/nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(base.join("repo/.git")).unwrap();
+
+        let resolved = resolve_project_path(&nested).unwrap();
+        assert_eq!(resolved, base.join("repo").canonicalize().unwrap());
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

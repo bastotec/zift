@@ -80,7 +80,7 @@ enum Commands {
         #[arg(short, long)]
         regex: bool,
     },
-    /// Add a project to zift (indexes and watches for changes)
+    /// Pre-index a project explicitly (optional)
     Add {
         /// Path to add
         #[arg(default_value = ".")]
@@ -309,4 +309,3 @@ fn handle_forget_command(path: &std::path::Path) -> Result<()> {
     }
     Ok(())
 }
-// test

@@ -4,6 +4,8 @@ use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{AddBos, LlamaModel};
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -23,12 +25,6 @@ pub struct EmbeddingClient {
 }
 
 impl EmbeddingClient {
-    /// Create a new embedding client.
-    ///
-    /// Note: Users need to download GGUF models and place them in ~/.cache/zift/models/
-    /// mkdir -p ~/.cache/zift/models
-    /// cd ~/.cache/zift/models
-    /// wget https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/nomic-embed-text-v1.5.Q4_K_M.gguf
     pub fn new(model_name: Option<&str>) -> Result<Self> {
         let backend = get_backend();
 
@@ -47,26 +43,68 @@ impl EmbeddingClient {
     }
 
     fn get_model_path(name: &str) -> Result<PathBuf> {
-        // Check ~/.cache/zift/models/ for GGUF files
         let cache_dir = dirs::cache_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("zift/models");
-
-        let filename = match name {
-            "nomic-embed-text" | "nomic" => "nomic-embed-text-v1.5.Q4_K_M.gguf",
-            "bge-small" => "bge-small-en-v1.5.Q4_K_M.gguf",
-            _ => "nomic-embed-text-v1.5.Q4_K_M.gguf",
-        };
-
+        let (filename, url) = Self::model_spec(name);
         let path = cache_dir.join(filename);
+
         if !path.exists() {
-            anyhow::bail!(
-                "Model not found: {}. Download from HuggingFace and place in {:?}",
-                filename,
-                cache_dir
-            );
+            Self::download_model(&cache_dir, &path, filename, url)?;
         }
+
         Ok(path)
+    }
+
+    fn model_spec(name: &str) -> (&'static str, &'static str) {
+        match name {
+            "nomic-embed-text" | "nomic" => (
+                "nomic-embed-text-v1.5.Q4_K_M.gguf",
+                "https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/nomic-embed-text-v1.5.Q4_K_M.gguf?download=true",
+            ),
+            "bge-small" => (
+                "bge-small-en-v1.5.Q4_K_M.gguf",
+                "https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf/resolve/main/bge-small-en-v1.5-q4_k_m.gguf?download=true",
+            ),
+            _ => (
+                "nomic-embed-text-v1.5.Q4_K_M.gguf",
+                "https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/nomic-embed-text-v1.5.Q4_K_M.gguf?download=true",
+            ),
+        }
+    }
+
+    fn download_model(
+        cache_dir: &PathBuf,
+        path: &PathBuf,
+        filename: &str,
+        url: &str,
+    ) -> Result<()> {
+        fs::create_dir_all(cache_dir)?;
+
+        let temp_path = path.with_extension("download");
+        if temp_path.exists() {
+            let _ = fs::remove_file(&temp_path);
+        }
+
+        eprintln!("Downloading embedding model {}...", filename);
+
+        let mut response = reqwest::blocking::get(url)
+            .with_context(|| format!("Failed to start download for {}", filename))?
+            .error_for_status()
+            .with_context(|| format!("Failed to download {}", filename))?;
+
+        let mut file = File::create(&temp_path)
+            .with_context(|| format!("Failed to create {}", temp_path.display()))?;
+        response
+            .copy_to(&mut file)
+            .with_context(|| format!("Failed while downloading {}", filename))?;
+        file.flush()?;
+
+        fs::rename(&temp_path, path)
+            .with_context(|| format!("Failed to finalize model at {}", path.display()))?;
+
+        eprintln!("Saved model to {}", path.display());
+        Ok(())
     }
 
     pub fn max_chars(&self) -> usize {

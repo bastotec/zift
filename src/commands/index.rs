@@ -14,7 +14,7 @@ use crate::Config;
 /// - If --sync: Always do blocking index
 /// - Otherwise: Just register and print message
 pub async fn run(path: &Path, force: bool, sync: bool, config: &Config) -> Result<()> {
-    let path = path.canonicalize()?;
+    let path = crate::registry::resolve_project_path(path)?;
 
     // Register project
     let mut registry = ProjectRegistry::load()?;

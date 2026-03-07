@@ -66,13 +66,23 @@ curl -sSL https://raw.githubusercontent.com/brunobasto/zift/main/scripts/install
 > [!NOTE]
 > **Developers:** You can also install manually via `cargo install --path .` from the root of this repository.
 
-### 2. Indexing
+### 2. Search Immediately
 
-Before searching, you need to add your project to the **zift** index.
+You can search right away. On first run, **zift** will:
+
+- detect the nearest Git root
+- register that project automatically
+- build the index if it does not exist yet
+- download the default embedding model on demand
 
 ```bash
-# Index the current directory
-zift add .
+zift "how to handle auth"
+```
+
+If you want to pre-index a project explicitly, you can still do that:
+
+```bash
+zift add . --sync
 ```
 
 ### 3. Search Modes
