@@ -7,11 +7,6 @@ pub use simple::CodeChunker;
 use crate::store::Chunk;
 use std::path::Path;
 
-/// Trait for code chunking strategies
-pub trait Chunker {
-    fn chunk(&self, file_path: &Path, content: &str) -> Vec<Chunk>;
-}
-
 /// Smart chunker that tries AST first, falls back to line-based
 pub struct SmartChunker {
     max_lines: usize,

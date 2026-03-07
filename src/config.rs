@@ -147,7 +147,7 @@ mod tests {
     #[test]
     fn test_default_config() {
         let config = Config::default();
-        assert_eq!(config.model, "jina-code");
+        assert_eq!(config.model, "nomic");
         assert_eq!(config.chunk_max_lines, 50);
     }
 

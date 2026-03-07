@@ -37,7 +37,7 @@ pub struct IndexStats {
 /// Compute SHA256 hash of a file
 pub fn compute_file_hash(path: &Path) -> anyhow::Result<String> {
     use sha2::{Digest, Sha256};
-    
+
     let content = std::fs::read(path)?;
     let mut hasher = Sha256::new();
     hasher.update(&content);

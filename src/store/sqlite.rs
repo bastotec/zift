@@ -8,7 +8,6 @@ use super::{Chunk, IndexStats, SearchResult};
 
 pub struct VectorStore {
     conn: Connection,
-    root_path: PathBuf,
 }
 
 impl VectorStore {
@@ -30,10 +29,7 @@ impl VectorStore {
             },
         )?;
 
-        let store = Self {
-            conn,
-            root_path: root_path.to_path_buf(),
-        };
+        let store = Self { conn };
 
         store.init_schema()?;
         Ok(store)
@@ -77,7 +73,7 @@ impl VectorStore {
 
         // Set default metadata if not exists
         self.conn.execute(
-            "INSERT OR IGNORE INTO metadata (key, value) VALUES ('model', 'jina-code')",
+            "INSERT OR IGNORE INTO metadata (key, value) VALUES ('model', 'nomic')",
             [],
         )?;
         self.conn.execute(
@@ -93,6 +89,18 @@ impl VectorStore {
             .conn
             .query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))?;
         Ok(count > 0)
+    }
+
+    pub fn set_index_metadata(&self, model: &str, dimension: usize) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES ('model', ?1)",
+            [model],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES ('dimension', ?1)",
+            [dimension.to_string()],
+        )?;
+        Ok(())
     }
 
     pub fn clear(&mut self) -> Result<()> {
@@ -288,30 +296,6 @@ impl VectorStore {
             })
         })?;
         results.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-    }
-
-    pub fn remove_file(&self, path: &str) -> Result<()> {
-        // Before deleting from chunks, get the IDs
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id FROM chunks WHERE file_path = ?1")?;
-        let chunk_ids: Vec<i64> = stmt
-            .query_map(params![path], |row| row.get(0))?
-            .collect::<Result<Vec<i64>, _>>()?;
-
-        // Delete from FTS
-        for id in chunk_ids {
-            self.conn
-                .execute("DELETE FROM chunks_fts WHERE rowid = ?1", params![id])?;
-        }
-
-        // Then delete from chunks table
-        self.conn
-            .execute("DELETE FROM chunks WHERE file_path = ?1", params![path])?;
-        self.conn
-            .execute("DELETE FROM files WHERE path = ?1", params![path])?;
-
-        Ok(())
     }
 
     pub fn stats(&self) -> Result<IndexStats> {

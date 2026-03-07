@@ -6,7 +6,16 @@ use std::time::{Duration, Instant};
 use crate::store::SearchResult;
 use crate::{Config, OutputFormat};
 
-pub async fn run(query: &str, path: &Path, limit: usize, format: &OutputFormat, local: bool, exact: bool, regex: bool, config: &Config) -> Result<()> {
+pub async fn run(
+    query: &str,
+    path: &Path,
+    limit: usize,
+    format: &OutputFormat,
+    local: bool,
+    exact: bool,
+    regex: bool,
+    config: &Config,
+) -> Result<()> {
     let total_start = Instant::now();
     let path = path.canonicalize()?;
     let cwd = std::env::current_dir()?.canonicalize()?;
@@ -19,41 +28,55 @@ pub async fn run(query: &str, path: &Path, limit: usize, format: &OutputFormat, 
 
     // Get the store
     let store = crate::store::VectorStore::open(&path)?;
-    
+
     // Check if index exists
     if !store.has_index()? {
-        eprintln!("No index found for {}. Run 'zift add --sync' first.", path.display());
+        eprintln!(
+            "No index found for {}. Run 'zift add --sync' first.",
+            path.display()
+        );
         return Ok(());
+    }
+
+    let stats = store.stats()?;
+    if stats.model_name != config.model {
+        anyhow::bail!(
+            "Index model '{}' does not match configured model '{}'. Rebuild with 'zift add --sync --force {}'.",
+            stats.model_name,
+            config.model,
+            path.display()
+        );
     }
 
     // Search
     let search_limit = if local { limit * 10 } else { limit };
     let retrieval_start = Instant::now();
-    
+
     let results = if regex {
         store.search_regex(query, search_limit)?
     } else if exact {
         store.search_exact(query, search_limit)?
     } else {
         // Get embedding for query using config
-        let client = crate::embedding::EmbeddingClient::new(
-            Some(&config.model),
-        )?;
+        let client = crate::embedding::EmbeddingClient::new(Some(&config.model))?;
         let query_embedding = client.embed(&[query.to_string()]).await?;
         let query_vec = &query_embedding[0];
 
         // Run both searches for hybrid RRF fusion
         let semantic_results = store.search(query_vec, search_limit * 2)?;
-        let lexical_results = store.search_fts(query, search_limit * 2).unwrap_or_default();
-        
+        let lexical_results = store
+            .search_fts(query, search_limit * 2)
+            .unwrap_or_default();
+
         // Fuse results
         rrf_fusion(semantic_results, lexical_results, 60.0)
     };
-    
+
     // Filter to local directory if requested
     let results: Vec<_> = if local {
         let cwd_relative = cwd.strip_prefix(&path).unwrap_or(&cwd);
-        results.into_iter()
+        results
+            .into_iter()
             .filter(|r| {
                 let result_path = Path::new(&r.file_path);
                 result_path.starts_with(cwd_relative)
@@ -63,12 +86,17 @@ pub async fn run(query: &str, path: &Path, limit: usize, format: &OutputFormat, 
     } else {
         results.into_iter().take(limit).collect()
     };
-    
+
     let retrieval_time = retrieval_start.elapsed();
 
     if results.is_empty() {
         println!("No results found.");
-        print_performance_summary(total_start.elapsed(), retrieval_time, index_time, indexed_count);
+        print_performance_summary(
+            total_start.elapsed(),
+            retrieval_time,
+            index_time,
+            indexed_count,
+        );
         return Ok(());
     }
 
@@ -95,7 +123,12 @@ pub async fn run(query: &str, path: &Path, limit: usize, format: &OutputFormat, 
         }
     }
 
-    print_performance_summary(total_start.elapsed(), retrieval_time, index_time, indexed_count);
+    print_performance_summary(
+        total_start.elapsed(),
+        retrieval_time,
+        index_time,
+        indexed_count,
+    );
 
     Ok(())
 }
@@ -111,24 +144,33 @@ fn rrf_fusion(
 
     // Score semantic results by rank
     for (rank, result) in semantic.into_iter().enumerate() {
-        let key = format!("{}:{}:{}", result.file_path, result.start_line, result.end_line);
+        let key = format!(
+            "{}:{}:{}",
+            result.file_path, result.start_line, result.end_line
+        );
         let rrf_score = 1.0 / (k + rank as f32 + 1.0);
-        scores.entry(key.clone())
+        scores
+            .entry(key.clone())
             .and_modify(|(s, _)| *s += rrf_score)
             .or_insert((rrf_score, Some(result)));
     }
 
     // Score lexical results by rank
     for (rank, result) in lexical.into_iter().enumerate() {
-        let key = format!("{}:{}:{}", result.file_path, result.start_line, result.end_line);
+        let key = format!(
+            "{}:{}:{}",
+            result.file_path, result.start_line, result.end_line
+        );
         let rrf_score = 1.0 / (k + rank as f32 + 1.0);
-        scores.entry(key.clone())
+        scores
+            .entry(key.clone())
             .and_modify(|(s, _)| *s += rrf_score)
             .or_insert((rrf_score, Some(result)));
     }
 
     // Sort by combined score and extract results
-    let mut results: Vec<_> = scores.into_iter()
+    let mut results: Vec<_> = scores
+        .into_iter()
         .filter_map(|(_, (score, result))| {
             result.map(|mut r| {
                 r.score = score;
@@ -137,7 +179,11 @@ fn rrf_fusion(
         })
         .collect();
 
-    results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    results.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 
     // Normalize scores so 1.0 is the maximum possible RRF score (Rank 1 in both semantic & lexical)
     let max_possible = 2.0 / (k + 1.0);
@@ -150,11 +196,16 @@ fn rrf_fusion(
     results
 }
 
-fn print_performance_summary(total: Duration, retrieval: Duration, index: Duration, indexed_count: usize) {
+fn print_performance_summary(
+    total: Duration,
+    retrieval: Duration,
+    index: Duration,
+    indexed_count: usize,
+) {
     let total_ms = total.as_millis();
     let retrieval_ms = retrieval.as_millis();
     let index_ms = index.as_millis();
-    
+
     if indexed_count > 0 {
         eprintln!(
             "⏱ {}ms total (retrieval: {}ms, indexed {} files: {}ms)",
@@ -168,32 +219,34 @@ fn print_performance_summary(total: Duration, retrieval: Duration, index: Durati
 /// Refresh stale files, returns count of files indexed
 async fn refresh_stale_files(path: &Path, config: &Config) -> Result<usize> {
     let store = crate::store::VectorStore::open(path)?;
-    
+
+    let stats = store.stats()?;
+    if stats.model_name != config.model {
+        return Ok(0);
+    }
+
     // Get list of files that need re-indexing
     let stale_files = store.get_stale_files(path)?;
-    
+
     if stale_files.is_empty() {
         return Ok(0);
     }
-    
+
     let count = stale_files.len();
     eprintln!("Refreshing {} stale files...", count);
-    
-    let client = crate::embedding::EmbeddingClient::new(
-        Some(&config.model),
-    )?;
-    
-    let chunker = crate::chunker::SmartChunker::with_config(
-        config.chunk_max_lines,
-        config.chunk_overlap,
-    ).with_max_chars(client.max_chars());
-    
+
+    let client = crate::embedding::EmbeddingClient::new(Some(&config.model))?;
+
+    let chunker =
+        crate::chunker::SmartChunker::with_config(config.chunk_max_lines, config.chunk_overlap)
+            .with_max_chars(client.max_chars());
+
     let store = crate::store::VectorStore::open(path)?;
-    
+
     for file_path in &stale_files {
-        let relative_path = file_path.strip_prefix(path).unwrap_or(file_path);
+        let relative_path = file_path.strip_prefix(path).unwrap_or(file_path.as_path());
         let file_hash = crate::store::compute_file_hash(file_path)?;
-        
+
         let content = match std::fs::read_to_string(file_path) {
             Ok(c) => c,
             Err(_) => {
@@ -202,21 +255,22 @@ async fn refresh_stale_files(path: &Path, config: &Config) -> Result<usize> {
                 continue;
             }
         };
-        
+
         let chunks = chunker.chunk(relative_path, &content);
-        let texts: Vec<String> = chunks.iter()
+        let texts: Vec<String> = chunks
+            .iter()
             .map(|c| format!("{}:{}\n{}", c.file_path, c.start_line, c.content))
             .collect();
-        
+
         if !texts.is_empty() {
             let embeddings = client.embed(&texts).await?;
             for (chunk, embedding) in chunks.into_iter().zip(embeddings) {
                 store.insert_chunk(&chunk, &embedding)?;
             }
         }
-        
+
         store.mark_file_indexed(relative_path, &file_hash)?;
     }
-    
+
     Ok(count)
 }

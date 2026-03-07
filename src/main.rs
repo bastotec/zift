@@ -1,10 +1,10 @@
+mod chunker;
 mod commands;
 mod config;
 mod embedding;
-mod store;
-mod chunker;
-mod watcher;
 mod registry;
+mod store;
+mod watcher;
 
 pub use config::Config;
 pub use registry::ProjectRegistry;
@@ -154,37 +154,46 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Load config with CLI overrides
-    let config = Config::load(None)?
-        .with_model(cli.model.clone());
+    let config = Config::load(None)?.with_model(cli.model.clone());
 
     // Handle shorthand query syntax: `zift "query" [path]`
     if let Some(query) = cli.query {
         let path = cli.path.unwrap_or_else(|| PathBuf::from("."));
         let limit = cli.limit.unwrap_or(config.default_limit);
-        return commands::query::run(&query, &path, limit, &cli.format, cli.local, cli.exact, cli.regex, &config).await;
+        return commands::query::run(
+            &query,
+            &path,
+            limit,
+            &cli.format,
+            cli.local,
+            cli.exact,
+            cli.regex,
+            &config,
+        )
+        .await;
     }
 
     // Handle subcommands
     match cli.command {
-        Some(Commands::Query { query, path, limit, format, local, exact, regex }) => {
+        Some(Commands::Query {
+            query,
+            path,
+            limit,
+            format,
+            local,
+            exact,
+            regex,
+        }) => {
             let limit = limit.unwrap_or(config.default_limit);
             commands::query::run(&query, &path, limit, &format, local, exact, regex, &config).await
         }
         Some(Commands::Add { path, force, sync }) => {
             commands::index::run(&path, force, sync, &config).await
         }
-        Some(Commands::Remove { path }) => {
-            handle_remove_command(&path)
-        }
-        Some(Commands::Forget { path }) => {
-            handle_forget_command(&path)
-        }
-        Some(Commands::Status { path }) => {
-            commands::status::run(&path, &config).await
-        }
-        Some(Commands::Config { action }) => {
-            handle_config_command(action)
-        }
+        Some(Commands::Remove { path }) => handle_remove_command(&path),
+        Some(Commands::Forget { path }) => handle_forget_command(&path),
+        Some(Commands::Status { path }) => commands::status::run(&path).await,
+        Some(Commands::Config { action }) => handle_config_command(action),
         None => {
             // No command and no query - show help
             use clap::CommandFactory;
@@ -206,11 +215,19 @@ fn handle_config_command(action: ConfigAction) -> Result<()> {
             println!();
             println!("Config files:");
             if let Some(global) = Config::global_config_path() {
-                let exists = if global.exists() { "(exists)" } else { "(not found)" };
+                let exists = if global.exists() {
+                    "(exists)"
+                } else {
+                    "(not found)"
+                };
                 println!("  Global:  {} {}", global.display(), exists);
             }
             let project = Config::project_config_path(&std::env::current_dir()?);
-            let exists = if project.exists() { "(exists)" } else { "(not found)" };
+            let exists = if project.exists() {
+                "(exists)"
+            } else {
+                "(not found)"
+            };
             println!("  Project: {} {}", project.display(), exists);
             Ok(())
         }
@@ -221,7 +238,7 @@ fn handle_config_command(action: ConfigAction) -> Result<()> {
             } else {
                 Config::project_config_path(&std::env::current_dir()?)
             };
-            
+
             // Load existing or create new
             let mut config = if path.exists() {
                 let content = std::fs::read_to_string(&path)?;
@@ -229,7 +246,7 @@ fn handle_config_command(action: ConfigAction) -> Result<()> {
             } else {
                 Config::default()
             };
-            
+
             // Update the value
             match key.as_str() {
                 "model" => config.model = value.clone(),
@@ -238,7 +255,7 @@ fn handle_config_command(action: ConfigAction) -> Result<()> {
                 "default_limit" => config.default_limit = value.parse()?,
                 _ => anyhow::bail!("Unknown config key: {}. Valid keys: model, chunk_max_lines, chunk_overlap, default_limit", key),
             }
-            
+
             config.save(&path)?;
             println!("Saved {} = {} to {}", key, value, path.display());
             Ok(())
@@ -271,14 +288,14 @@ fn handle_forget_command(path: &std::path::Path) -> Result<()> {
     // Remove from registry
     let mut registry = ProjectRegistry::load()?;
     let was_registered = registry.remove(path)?;
-    
+
     // Delete the database file
     let db_path = path.join(".zift.db");
     let db_existed = db_path.exists();
     if db_existed {
         std::fs::remove_file(&db_path)?;
     }
-    
+
     if was_registered || db_existed {
         println!("Forgot {} completely.", path.display());
         if was_registered {
