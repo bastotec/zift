@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
-use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::context::params::{LlamaContextParams, LlamaPoolingType};
+use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
@@ -127,32 +127,21 @@ impl EmbeddingClient {
 
         let model = self.model.clone();
         let model_name = self.model_name.clone();
-        let texts: Vec<_> = texts.iter().map(|t| {
-            if model_name.contains("nomic") {
-                format!("search_document: {}", t)
-            } else {
-                t.clone()
-            }
-        }).collect();
+        let texts: Vec<_> = texts
+            .iter()
+            .map(|t| {
+                if model_name.contains("nomic") {
+                    format!("search_document: {}", t)
+                } else {
+                    t.clone()
+                }
+            })
+            .collect();
 
         tokio::task::spawn_blocking(move || {
             let backend = get_backend();
             let n_ctx = context_size(&model_name);
-
-            let ctx_params = LlamaContextParams::default()
-                .with_embeddings(true)
-                .with_n_ctx(Some(NonZeroU32::new(n_ctx as u32).unwrap()))
-                .with_n_batch(2048)
-                .with_n_ubatch(2048)
-                .with_pooling_type(pooling_type(&model_name))
-                .with_n_threads(default_threads())
-                .with_n_threads_batch(default_threads_batch());
-
-            let mut ctx = model
-                .new_context(backend, ctx_params)
-                .context("Failed to create llama context")?;
-
-            let mut embeddings = Vec::with_capacity(texts.len());
+            let mut tokenized = Vec::with_capacity(texts.len());
 
             for text in texts {
                 let tokens = model
@@ -166,17 +155,31 @@ impl EmbeddingClient {
                     );
                 }
 
-                let mut batch = LlamaBatch::new(tokens.len(), 1);
-                batch
-                    .add_sequence(&tokens, 0, false)
-                    .context("Failed to add sequence to batch")?;
+                tokenized.push(tokens);
+            }
 
-                ctx.encode(&mut batch).context("Failed to encode batch")?;
+            let ctx_params = LlamaContextParams::default()
+                .with_embeddings(true)
+                .with_n_ctx(Some(NonZeroU32::new(n_ctx as u32).unwrap()))
+                .with_n_batch(2048)
+                .with_n_ubatch(2048)
+                .with_n_seq_max(tokenized.len() as u32)
+                .with_pooling_type(pooling_type(&model_name))
+                .with_n_threads(default_threads())
+                .with_n_threads_batch(default_threads_batch());
 
-                let embedding = ctx
-                    .embeddings_seq_ith(0)
-                    .context("Failed to get embeddings")?;
-                embeddings.push(embedding.to_vec());
+            let mut ctx = model
+                .new_context(backend, ctx_params)
+                .context("Failed to create llama context")?;
+
+            let mut embeddings = Vec::with_capacity(tokenized.len());
+            let mut start = 0;
+
+            while start < tokenized.len() {
+                let end = next_batch_end(&tokenized, start, n_ctx);
+                let batch_embeddings = embed_batch(&mut ctx, &tokenized[start..end])?;
+                embeddings.extend(batch_embeddings);
+                start = end;
             }
 
             Ok(embeddings)
@@ -211,4 +214,50 @@ fn default_threads_batch() -> i32 {
         .map(|n| n.get())
         .unwrap_or(8);
     cpus.min(10) as i32
+}
+
+fn next_batch_end(
+    tokenized: &[Vec<llama_cpp_2::token::LlamaToken>],
+    start: usize,
+    n_ctx: usize,
+) -> usize {
+    let mut total_tokens = 0;
+    let mut end = start;
+
+    while end < tokenized.len() {
+        let next = tokenized[end].len();
+        if end > start && total_tokens + next > n_ctx {
+            break;
+        }
+        total_tokens += next;
+        end += 1;
+    }
+
+    end.max(start + 1)
+}
+
+fn embed_batch(
+    ctx: &mut LlamaContext<'_>,
+    tokenized: &[Vec<llama_cpp_2::token::LlamaToken>],
+) -> Result<Vec<Vec<f32>>> {
+    let total_tokens: usize = tokenized.iter().map(Vec::len).sum();
+    let mut batch = LlamaBatch::new(total_tokens, tokenized.len() as i32);
+
+    for (seq_id, tokens) in tokenized.iter().enumerate() {
+        batch
+            .add_sequence(tokens, seq_id as i32, false)
+            .with_context(|| format!("Failed to add sequence {seq_id} to batch"))?;
+    }
+
+    ctx.encode(&mut batch).context("Failed to encode batch")?;
+
+    tokenized
+        .iter()
+        .enumerate()
+        .map(|(seq_id, _)| {
+            ctx.embeddings_seq_ith(seq_id as i32)
+                .with_context(|| format!("Failed to get embeddings for sequence {seq_id}"))
+                .map(|embedding| embedding.to_vec())
+        })
+        .collect()
 }
