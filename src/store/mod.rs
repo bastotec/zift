@@ -20,6 +20,18 @@ impl Chunk {
         format!("{}:{}\n{}", self.file_path, self.start_line, self.content)
     }
 
+    pub fn embedding_fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+
+        let mut hasher = Sha256::new();
+        hasher.update(self.content.as_bytes());
+        hasher.update([0]);
+        hasher.update(self.symbol_name.as_deref().unwrap_or_default().as_bytes());
+        hasher.update([0]);
+        hasher.update(self.language.as_deref().unwrap_or_default().as_bytes());
+        hex::encode(hasher.finalize())
+    }
+
     pub fn split_for_embedding(&self, max_chars: usize) -> Vec<Chunk> {
         if self.embedding_text().len() <= max_chars {
             return vec![self.clone()];

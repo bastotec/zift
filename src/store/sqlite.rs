@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::{Chunk, IndexStats, SearchResult};
@@ -132,6 +133,63 @@ impl VectorStore {
             params![path_str, hash, now],
         )?;
 
+        Ok(())
+    }
+
+    pub fn get_file_chunk_embeddings(&self, path: &Path) -> Result<HashMap<String, Vec<Vec<f32>>>> {
+        let path_str = path.to_string_lossy();
+        let mut stmt = self.conn.prepare(
+            "SELECT content, symbol_name, language, embedding FROM chunks WHERE file_path = ?1",
+        )?;
+
+        let rows = stmt.query_map([&path_str as &dyn rusqlite::ToSql], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            ))
+        })?;
+
+        let mut embeddings = HashMap::new();
+        for row in rows {
+            let (content, symbol_name, language, embedding_bytes) = row?;
+            let chunk = Chunk {
+                file_path: path_str.to_string(),
+                start_line: 0,
+                end_line: 0,
+                content,
+                symbol_name,
+                language,
+            };
+            embeddings
+                .entry(chunk.embedding_fingerprint())
+                .or_insert_with(Vec::new)
+                .push(bytes_to_embedding(&embedding_bytes));
+        }
+
+        Ok(embeddings)
+    }
+
+    pub fn delete_file_chunks(&self, path: &Path) -> Result<()> {
+        let path_str = path.to_string_lossy();
+
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM chunks WHERE file_path = ?1")?;
+        let chunk_ids = stmt
+            .query_map([&path_str as &dyn rusqlite::ToSql], |row| {
+                row.get::<_, i64>(0)
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        for chunk_id in chunk_ids {
+            self.conn
+                .execute("DELETE FROM chunks_fts WHERE rowid = ?1", [chunk_id])?;
+        }
+
+        self.conn
+            .execute("DELETE FROM chunks WHERE file_path = ?1", [path_str])?;
         Ok(())
     }
 

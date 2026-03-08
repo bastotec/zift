@@ -271,14 +271,41 @@ async fn refresh_stale_files(path: &Path, config: &Config) -> Result<usize> {
             .into_iter()
             .flat_map(|chunk| chunk.split_for_embedding(client.max_chars()))
             .collect();
-        let texts: Vec<String> = chunks
+        let mut reusable_embeddings = store.get_file_chunk_embeddings(relative_path)?;
+        let mut prepared_chunks: Vec<_> = chunks
             .iter()
-            .map(|c| c.embedding_text())
+            .cloned()
+            .map(|chunk| {
+                let embed_text = chunk.embedding_text();
+                let embedding = reusable_embeddings
+                    .get_mut(&chunk.embedding_fingerprint())
+                    .and_then(Vec::pop);
+                (chunk, embed_text, embedding)
+            })
+            .collect();
+
+        let texts: Vec<String> = prepared_chunks
+            .iter()
+            .filter(|(_, _, embedding)| embedding.is_none())
+            .map(|(_, embed_text, _)| embed_text.clone())
             .collect();
 
         if !texts.is_empty() {
             let embeddings = client.embed(&texts).await?;
-            for (chunk, embedding) in chunks.into_iter().zip(embeddings) {
+
+            for ((_, _, existing), embedding) in prepared_chunks
+                .iter_mut()
+                .filter(|(_, _, existing)| existing.is_none())
+                .zip(embeddings)
+            {
+                *existing = Some(embedding);
+            }
+        }
+
+        store.delete_file_chunks(relative_path)?;
+
+        for (chunk, _, embedding) in prepared_chunks {
+            if let Some(embedding) = embedding {
                 store.insert_chunk(&chunk, &embedding)?;
             }
         }

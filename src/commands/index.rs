@@ -1,6 +1,7 @@
 use anyhow::Result;
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -38,6 +39,13 @@ pub async fn run(path: &Path, force: bool, sync: bool, config: &Config) -> Resul
 struct PreparedChunk {
     chunk: crate::store::Chunk,
     embed_text: String,
+    embedding: Option<Vec<f32>>,
+}
+
+struct PreparedFile {
+    relative_path: std::path::PathBuf,
+    file_hash: String,
+    chunks: Vec<PreparedChunk>,
 }
 
 /// Blocking mode: Index immediately with parallel file processing
@@ -103,66 +111,133 @@ async fn run_blocking_mode(path: &Path, force: bool, config: &Config) -> Result<
                     .is_file_indexed(relative_path, file_hash)
                     .unwrap_or(false)
         })
+        .map(|(file_path, relative_path, file_hash)| {
+            let reusable_embeddings = store
+                .get_file_chunk_embeddings(&relative_path)
+                .unwrap_or_default();
+            (file_path, relative_path, file_hash, reusable_embeddings)
+        })
         .collect();
 
     // Parallel: Read files and create chunks
-    let prepared_chunks: Vec<PreparedChunk> = files_to_index
-        .par_iter()
-        .flat_map(|(file_path, relative_path, _file_hash)| {
-            pb.inc(1);
-            processed_count.fetch_add(1, Ordering::Relaxed);
+    let mut prepared_files: Vec<PreparedFile> = files_to_index
+        .into_par_iter()
+        .map(
+            |(file_path, relative_path, file_hash, mut reusable_embeddings): (
+                std::path::PathBuf,
+                std::path::PathBuf,
+                String,
+                HashMap<String, Vec<Vec<f32>>>,
+            )| {
+                pb.inc(1);
+                processed_count.fetch_add(1, Ordering::Relaxed);
 
-            let content = match std::fs::read_to_string(file_path) {
-                Ok(c) => c,
-                Err(_) => return vec![],
-            };
+                let content = match std::fs::read_to_string(file_path) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        return PreparedFile {
+                            relative_path,
+                            file_hash,
+                            chunks: vec![],
+                        }
+                    }
+                };
 
-            chunker
-                .chunk(relative_path, &content)
-                .into_iter()
-                .flat_map(|chunk| {
-                    chunk
-                        .split_for_embedding(client.max_chars())
-                        .into_iter()
-                        .map(|chunk| {
-                            let embed_text = chunk.embedding_text();
-                            PreparedChunk { chunk, embed_text }
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>()
-        })
+                let chunks = chunker
+                    .chunk(&relative_path, &content)
+                    .into_iter()
+                    .flat_map(|chunk| chunk.split_for_embedding(client.max_chars()))
+                    .map(|chunk| {
+                        let embed_text = chunk.embedding_text();
+                        let embedding = reusable_embeddings
+                            .get_mut(&chunk.embedding_fingerprint())
+                            .and_then(Vec::pop);
+
+                        PreparedChunk {
+                            chunk,
+                            embed_text,
+                            embedding,
+                        }
+                    })
+                    .collect();
+
+                PreparedFile {
+                    relative_path,
+                    file_hash,
+                    chunks,
+                }
+            },
+        )
         .collect();
 
     pb.finish_and_clear();
 
-    if prepared_chunks.is_empty() {
+    let total_chunks: usize = prepared_files.iter().map(|file| file.chunks.len()).sum();
+    if total_chunks == 0 {
         // Mark binary/empty files as indexed
-        for (_, relative_path, file_hash) in &files_to_index {
-            store.mark_file_indexed(relative_path, file_hash)?;
+        for file in &prepared_files {
+            store.delete_file_chunks(&file.relative_path)?;
+            store.mark_file_indexed(&file.relative_path, &file.file_hash)?;
         }
         println!("No text content to index.");
         return Ok(());
     }
 
-    // Phase 2: Batch embedding (fastembed handles internal parallelism)
-    println!("Embedding {} chunks...", prepared_chunks.len());
+    let total_to_embed: usize = prepared_files
+        .iter()
+        .map(|file| {
+            file.chunks
+                .iter()
+                .filter(|chunk| chunk.embedding.is_none())
+                .count()
+        })
+        .sum();
+    let total_reused = total_chunks.saturating_sub(total_to_embed);
+
+    println!(
+        "Embedding {} chunks{}...",
+        total_to_embed,
+        if total_reused > 0 {
+            format!(", reusing {}", total_reused)
+        } else {
+            String::new()
+        }
+    );
 
     const BATCH_SIZE: usize = 256;
-    let embed_pb = ProgressBar::new(prepared_chunks.len() as u64);
+    let embed_pb = ProgressBar::new(total_to_embed as u64);
     embed_pb.set_style(
         ProgressStyle::default_bar()
             .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len}")?
             .progress_chars("#>-"),
     );
 
-    for batch in prepared_chunks.chunks(BATCH_SIZE) {
-        let texts: Vec<String> = batch.iter().map(|p| p.embed_text.clone()).collect();
+    let pending: Vec<(usize, usize)> = prepared_files
+        .iter()
+        .enumerate()
+        .flat_map(|(file_idx, file)| {
+            file.chunks
+                .iter()
+                .enumerate()
+                .filter(|(_, chunk)| chunk.embedding.is_none())
+                .map(move |(chunk_idx, _)| (file_idx, chunk_idx))
+        })
+        .collect();
+
+    for batch in pending.chunks(BATCH_SIZE) {
+        let texts: Vec<String> = batch
+            .iter()
+            .map(|(file_idx, chunk_idx)| {
+                prepared_files[*file_idx].chunks[*chunk_idx]
+                    .embed_text
+                    .clone()
+            })
+            .collect();
 
         let embeddings = client.embed(&texts).await?;
 
-        for (prepared, embedding) in batch.iter().zip(embeddings.into_iter()) {
-            store.insert_chunk(&prepared.chunk, &embedding)?;
+        for ((file_idx, chunk_idx), embedding) in batch.iter().zip(embeddings.into_iter()) {
+            prepared_files[*file_idx].chunks[*chunk_idx].embedding = Some(embedding);
         }
 
         embed_pb.inc(batch.len() as u64);
@@ -170,12 +245,16 @@ async fn run_blocking_mode(path: &Path, force: bool, config: &Config) -> Result<
 
     embed_pb.finish_and_clear();
 
-    // Mark all processed files as indexed
-    let mut indexed_files = std::collections::HashSet::new();
-    for (_, relative_path, file_hash) in &files_to_index {
-        if indexed_files.insert(relative_path.clone()) {
-            store.mark_file_indexed(relative_path, file_hash)?;
+    for file in &prepared_files {
+        store.delete_file_chunks(&file.relative_path)?;
+
+        for prepared in &file.chunks {
+            if let Some(embedding) = &prepared.embedding {
+                store.insert_chunk(&prepared.chunk, embedding)?;
+            }
         }
+
+        store.mark_file_indexed(&file.relative_path, &file.file_hash)?;
     }
 
     let stats = store.stats()?;
