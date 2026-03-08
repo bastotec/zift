@@ -284,21 +284,31 @@ async fn refresh_stale_files(path: &Path, config: &Config) -> Result<usize> {
             })
             .collect();
 
-        let texts: Vec<String> = prepared_chunks
+        let texts_to_embed: Vec<String> = prepared_chunks
             .iter()
             .filter(|(_, _, embedding)| embedding.is_none())
             .map(|(_, embed_text, _)| embed_text.clone())
             .collect();
 
-        if !texts.is_empty() {
-            let embeddings = client.embed(&texts).await?;
+        if !texts_to_embed.is_empty() {
+            // Deduplicate within this file's refresh
+            let mut embed_locs: std::collections::HashMap<String, Vec<usize>> =
+                std::collections::HashMap::new();
+            for (idx, (_, embed_text, embedding)) in prepared_chunks.iter().enumerate() {
+                if embedding.is_none() {
+                    embed_locs.entry(embed_text.clone()).or_default().push(idx);
+                }
+            }
 
-            for ((_, _, existing), embedding) in prepared_chunks
-                .iter_mut()
-                .filter(|(_, _, existing)| existing.is_none())
-                .zip(embeddings)
-            {
-                *existing = Some(embedding);
+            let unique_texts: Vec<_> = embed_locs.keys().cloned().collect();
+            let embeddings = client.embed(&unique_texts).await?;
+
+            for (text, embedding) in unique_texts.iter().zip(embeddings.into_iter()) {
+                if let Some(idxs) = embed_locs.get(text) {
+                    for &idx in idxs {
+                        prepared_chunks[idx].2 = Some(embedding.clone());
+                    }
+                }
             }
         }
 

@@ -194,53 +194,58 @@ async fn run_blocking_mode(path: &Path, force: bool, config: &Config) -> Result<
         .sum();
     let total_reused = total_chunks.saturating_sub(total_to_embed);
 
+    // Build deduplication map: embed_text → list of (file_idx, chunk_idx)
+    let mut embed_locations: std::collections::HashMap<String, Vec<(usize, usize)>> =
+        std::collections::HashMap::new();
+    for (file_idx, file) in prepared_files.iter().enumerate() {
+        for (chunk_idx, chunk) in file.chunks.iter().enumerate() {
+            if chunk.embedding.is_none() {
+                embed_locations
+                    .entry(chunk.embed_text.clone())
+                    .or_default()
+                    .push((file_idx, chunk_idx));
+            }
+        }
+    }
+
+    let unique_count = embed_locations.len();
+    let dedup_saved = total_to_embed.saturating_sub(unique_count);
+
     println!(
-        "Embedding {} chunks{}...",
+        "Embedding {} chunks{} ({} unique{})...",
         total_to_embed,
         if total_reused > 0 {
             format!(", reusing {}", total_reused)
+        } else {
+            String::new()
+        },
+        unique_count,
+        if dedup_saved > 0 {
+            format!(", dedup saved {}", dedup_saved)
         } else {
             String::new()
         }
     );
 
     const BATCH_SIZE: usize = 256;
-    let embed_pb = ProgressBar::new(total_to_embed as u64);
+    let embed_pb = ProgressBar::new(unique_count as u64);
     embed_pb.set_style(
         ProgressStyle::default_bar()
             .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len}")?
             .progress_chars("#>-"),
     );
 
-    let pending: Vec<(usize, usize)> = prepared_files
-        .iter()
-        .enumerate()
-        .flat_map(|(file_idx, file)| {
-            file.chunks
-                .iter()
-                .enumerate()
-                .filter(|(_, chunk)| chunk.embedding.is_none())
-                .map(move |(chunk_idx, _)| (file_idx, chunk_idx))
-        })
-        .collect();
-
-    for batch in pending.chunks(BATCH_SIZE) {
-        let texts: Vec<String> = batch
-            .iter()
-            .map(|(file_idx, chunk_idx)| {
-                prepared_files[*file_idx].chunks[*chunk_idx]
-                    .embed_text
-                    .clone()
-            })
-            .collect();
-
-        let embeddings = client.embed(&texts).await?;
-
-        for ((file_idx, chunk_idx), embedding) in batch.iter().zip(embeddings.into_iter()) {
-            prepared_files[*file_idx].chunks[*chunk_idx].embedding = Some(embedding);
+    let unique_texts: Vec<_> = embed_locations.keys().cloned().collect();
+    for batch_texts in unique_texts.chunks(BATCH_SIZE) {
+        let embeddings = client.embed(batch_texts).await?;
+        for (text, embedding) in batch_texts.iter().zip(embeddings.into_iter()) {
+            if let Some(locations) = embed_locations.get(text) {
+                for &(file_idx, chunk_idx) in locations {
+                    prepared_files[file_idx].chunks[chunk_idx].embedding = Some(embedding.clone());
+                }
+            }
         }
-
-        embed_pb.inc(batch.len() as u64);
+        embed_pb.inc(batch_texts.len() as u64);
     }
 
     embed_pb.finish_and_clear();
