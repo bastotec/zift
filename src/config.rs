@@ -31,8 +31,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             model: "nomic".to_string(),
-            chunk_max_lines: 50,
-            chunk_overlap: 10,
+            chunk_max_lines: 100,
+            chunk_overlap: 20,
             default_limit: 10,
         }
     }
@@ -149,7 +149,7 @@ mod tests {
     fn test_default_config() {
         let config = Config::default();
         assert_eq!(config.model, "nomic");
-        assert_eq!(config.chunk_max_lines, 50);
+        assert_eq!(config.chunk_max_lines, 100);
     }
 
     #[test]
