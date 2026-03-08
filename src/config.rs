@@ -134,6 +134,7 @@ impl Config {
             "bge-small" => 384,
             "minilm" => 384,
             "nomic" => 768,
+            "qwen3" | "qwen3-embedding" => 1024,
             "gemma" => 1024,
             _ => 768, // Default fallback
         }

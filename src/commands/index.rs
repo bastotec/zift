@@ -120,12 +120,15 @@ async fn run_blocking_mode(path: &Path, force: bool, config: &Config) -> Result<
             chunker
                 .chunk(relative_path, &content)
                 .into_iter()
-                .map(|chunk| {
-                    let embed_text = format!(
-                        "{}:{}\n{}",
-                        chunk.file_path, chunk.start_line, chunk.content
-                    );
-                    PreparedChunk { chunk, embed_text }
+                .flat_map(|chunk| {
+                    chunk
+                        .split_for_embedding(client.max_chars())
+                        .into_iter()
+                        .map(|chunk| {
+                            let embed_text = chunk.embedding_text();
+                            PreparedChunk { chunk, embed_text }
+                        })
+                        .collect::<Vec<_>>()
                 })
                 .collect::<Vec<_>>()
         })

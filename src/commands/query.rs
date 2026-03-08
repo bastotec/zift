@@ -266,10 +266,14 @@ async fn refresh_stale_files(path: &Path, config: &Config) -> Result<usize> {
             }
         };
 
-        let chunks = chunker.chunk(relative_path, &content);
+        let chunks: Vec<_> = chunker
+            .chunk(relative_path, &content)
+            .into_iter()
+            .flat_map(|chunk| chunk.split_for_embedding(client.max_chars()))
+            .collect();
         let texts: Vec<String> = chunks
             .iter()
-            .map(|c| format!("{}:{}\n{}", c.file_path, c.start_line, c.content))
+            .map(|c| c.embedding_text())
             .collect();
 
         if !texts.is_empty() {
