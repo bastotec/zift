@@ -64,14 +64,6 @@ impl EmbeddingClient {
                 "nomic-embed-text-v1.5.Q4_K_M.gguf",
                 "https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/nomic-embed-text-v1.5.Q4_K_M.gguf?download=true",
             ),
-            "qwen3" | "qwen3-embedding" => (
-                "Qwen3-Embedding-0.6B-Q8_0.gguf",
-                "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf?download=true",
-            ),
-            "bge-small" => (
-                "bge-small-en-v1.5.Q4_K_M.gguf",
-                "https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf/resolve/main/bge-small-en-v1.5-q4_k_m.gguf?download=true",
-            ),
             _ => (
                 "nomic-embed-text-v1.5.Q4_K_M.gguf",
                 "https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/nomic-embed-text-v1.5.Q4_K_M.gguf?download=true",
@@ -114,10 +106,7 @@ impl EmbeddingClient {
     }
 
     pub fn max_chars(&self) -> usize {
-        match self.model_name.as_str() {
-            "qwen3" | "qwen3-embedding" => 6000,
-            _ => 1500, // conservative cap to stay under llama.cpp's 2048-token context for code-heavy chunks
-        }
+        1500 // conservative cap to stay under llama.cpp's 2048-token context for code-heavy chunks
     }
 
     pub async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
@@ -190,14 +179,12 @@ impl EmbeddingClient {
 
 fn context_size(model_name: &str) -> usize {
     match model_name {
-        "qwen3" | "qwen3-embedding" => 8192,
         _ => 2048,
     }
 }
 
 fn pooling_type(model_name: &str) -> LlamaPoolingType {
     match model_name {
-        "qwen3" | "qwen3-embedding" => LlamaPoolingType::Last,
         _ => LlamaPoolingType::Mean,
     }
 }
