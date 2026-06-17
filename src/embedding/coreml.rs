@@ -4,10 +4,10 @@
 //! `coreml_shim.mm`). Mean-pooling + L2 normalization are baked into the CoreML
 //! graph, so the model emits final embeddings directly.
 //!
-//! Chunks are routed to the smallest fixed-shape model that fits their token
-//! length; longer chunks are truncated to the largest available bucket. Short
-//! chunks therefore embed far cheaper than the long tail — the key to staying
-//! under the index-time budget on the ANE.
+//! Each chunk is split into <=128-token windows ([CLS] + <=126 content + [SEP]);
+//! every window is embedded and the windows are length-weighted averaged back
+//! into one embedding, so long chunks are covered in full (no truncation).
+//! Windows route to the smallest fixed-shape model that fits.
 //!
 //! Provisioning: the tokenizer auto-downloads from HuggingFace; the (large)
 //! compiled models are built once via `scripts/build-ane-models.sh`. The first
@@ -41,16 +41,18 @@ extern "C" {
 
 const DIM: usize = 384;
 const BATCH: usize = 64;
-/// Candidate sequence-length buckets, ascending. Only the ones whose compiled
-/// model is present on disk are actually loaded; a chunk routes to the smallest
-/// bucket that fits and longer chunks are truncated to the largest.
+/// Candidate window sequence-length buckets, ascending. Only the ones whose
+/// compiled model is present on disk are loaded; a window routes to the smallest
+/// bucket that fits.
 ///
-/// Capped at 128 tokens: this is the speed/quality point that indexes docana
-/// from scratch in ~42s (under the 60s target) with correct, discriminative
-/// embeddings. Adding 256 (and provisioning `minilm_s256.mlmodelc`) embeds
-/// longer chunks in full but pushes indexing to ~110s. 64 stays a candidate for
-/// a faster short-chunk path once its conversion is reliable.
+/// Chunks are split into <=128-token windows and length-weighted averaged, so
+/// content is embedded in full (lossless). A 64 bucket would speed up the short
+/// tail once its conversion is reliable.
 const CANDIDATE_BUCKETS: [usize; 2] = [64, 128];
+
+/// BERT special-token ids (bert-base-uncased vocab, used by MiniLM-L6).
+const CLS_ID: i32 = 101;
+const SEP_ID: i32 = 102;
 
 const TOKENIZER_FILE: &str = "minilm-l6-tokenizer.json";
 const TOKENIZER_URL: &str =
@@ -218,37 +220,61 @@ fn bucket_for(len: usize, buckets: &[usize]) -> usize {
     *buckets.last().unwrap()
 }
 
+struct Window {
+    text_idx: usize,
+    ids: Vec<i32>,
+    weight: f32, // content token count (excludes CLS/SEP)
+}
+
 fn embed_blocking(
     tokenizer: &Tokenizer,
     models: &HashMap<usize, Model>,
     buckets: &[usize],
     texts: &[String],
 ) -> Result<Vec<Vec<f32>>> {
+    // Tokenize without special tokens; we frame each window with [CLS]/[SEP] below.
     let encodings = tokenizer
-        .encode_batch(texts.to_vec(), true)
+        .encode_batch(texts.to_vec(), false)
         .map_err(|e| anyhow!("tokenization failed: {e}"))?;
 
     let max_seq = *buckets.last().unwrap();
-    let token_ids: Vec<Vec<i32>> = encodings
-        .iter()
-        .map(|enc| {
-            let ids = enc.get_ids();
-            let take = ids.len().min(max_seq);
-            ids[..take].iter().map(|&x| x as i32).collect()
-        })
-        .collect();
+    let content_per_window = max_seq.saturating_sub(2).max(1);
 
-    // Group chunk indices by the bucket (seq length) they route to.
-    let mut by_bucket: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (i, ids) in token_ids.iter().enumerate() {
-        by_bucket
-            .entry(bucket_for(ids.len(), buckets))
-            .or_default()
-            .push(i);
+    // Split each chunk's content into <=content_per_window pieces; each becomes a
+    // proper [CLS] ... [SEP] window. Nothing is truncated.
+    let mut windows: Vec<Window> = Vec::new();
+    for (ti, enc) in encodings.iter().enumerate() {
+        let content = enc.get_ids();
+        if content.is_empty() {
+            windows.push(Window {
+                text_idx: ti,
+                ids: vec![CLS_ID, SEP_ID],
+                weight: 1.0,
+            });
+            continue;
+        }
+        for piece in content.chunks(content_per_window) {
+            let mut ids = Vec::with_capacity(piece.len() + 2);
+            ids.push(CLS_ID);
+            ids.extend(piece.iter().map(|&x| x as i32));
+            ids.push(SEP_ID);
+            windows.push(Window {
+                text_idx: ti,
+                ids,
+                weight: piece.len() as f32,
+            });
+        }
     }
 
-    let mut out: Vec<Vec<f32>> = vec![Vec::new(); texts.len()];
-
+    // Embed every window, grouped by the bucket that fits it.
+    let mut win_emb: Vec<Vec<f32>> = vec![Vec::new(); windows.len()];
+    let mut by_bucket: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (wi, w) in windows.iter().enumerate() {
+        by_bucket
+            .entry(bucket_for(w.ids.len(), buckets))
+            .or_default()
+            .push(wi);
+    }
     for (&seq, idxs) in by_bucket.iter() {
         let model = models
             .get(&seq)
@@ -257,8 +283,8 @@ fn embed_blocking(
         for batch_idx in idxs.chunks(BATCH) {
             let mut ids = vec![0i32; BATCH * seq];
             let mut mask = vec![0i32; BATCH * seq];
-            for (row, &ci) in batch_idx.iter().enumerate() {
-                let toks = &token_ids[ci];
+            for (row, &wi) in batch_idx.iter().enumerate() {
+                let toks = &windows[wi].ids;
                 let l = toks.len().min(seq);
                 ids[row * seq..row * seq + l].copy_from_slice(&toks[..l]);
                 for m in &mut mask[row * seq..row * seq + l] {
@@ -282,8 +308,36 @@ fn embed_blocking(
                 return Err(anyhow!("zift_cml_embed failed (rc={rc}, seq={seq})"));
             }
 
-            for (row, &ci) in batch_idx.iter().enumerate() {
-                out[ci] = emb[row * DIM..row * DIM + DIM].to_vec();
+            for (row, &wi) in batch_idx.iter().enumerate() {
+                win_emb[wi] = emb[row * DIM..row * DIM + DIM].to_vec();
+            }
+        }
+    }
+
+    // Length-weighted mean of each chunk's windows, then L2-normalize. For a
+    // single-window (<=126 token) chunk this reduces to the window embedding,
+    // identical to the non-windowed path.
+    let mut out = vec![vec![0f32; DIM]; texts.len()];
+    let mut wsum = vec![0f32; texts.len()];
+    for (wi, w) in windows.iter().enumerate() {
+        let e = &win_emb[wi];
+        if e.len() != DIM {
+            continue;
+        }
+        let acc = &mut out[w.text_idx];
+        for d in 0..DIM {
+            acc[d] += w.weight * e[d];
+        }
+        wsum[w.text_idx] += w.weight;
+    }
+    for (ti, v) in out.iter_mut().enumerate() {
+        if wsum[ti] == 0.0 {
+            continue; // empty chunk -> zero vector
+        }
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            for x in v.iter_mut() {
+                *x /= norm;
             }
         }
     }
